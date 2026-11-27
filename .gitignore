@@ -1,0 +1,22 @@
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc
+*.nav
+*.snm
+*.vrb
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+__pycache__/
+out/
+.venv/
+# course files, not part of the repo
+*.zip
+SEN421_*.pdf
+*.docx
+CLAUDE_CODE_HANDOFF.md
+.claude/
+paper/report.pdf
+paper/slides.pdf

@@ -1,0 +1,183 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+\usetheme{default}
+\usecolortheme{seahorse}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,fit,backgrounds}
+
+\title{When Does Serverless Stop Being Cheaper?}
+\subtitle{A break-even cost model for a small web API on AWS\\[2pt]\small SEN421 Cloud Project, Topic 12 (Part B)}
+\author{Osman Enes Do\u{g}aner \quad B2305.010118}
+\institute{Istanbul Ayd\i n University}
+\date{Fall 2026}
+
+\begin{document}
+
+\begin{frame}
+\titlepage
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{The question}
+\begin{itemize}
+\item Functions (FaaS): pay \textbf{per request}, nothing when idle.
+\item Servers / containers: pay \textbf{per hour}, busy or idle.
+\item So there must be a traffic level where the lines cross.
+\end{itemize}
+\vspace{6pt}
+\begin{block}{Research question}
+At what average request rate does AWS Lambda become more expensive than an always-on deployment,
+and how sensitive is that point to \emph{memory}, \emph{run time} and \emph{traffic peaks}?
+\end{block}
+\vspace{4pt}
+\small Why it matters: the choice is hard to reverse once code is written for one platform.
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Four designs for the same JSON API}
+\centering
+\begin{tikzpicture}[
+	font=\scriptsize,
+	box/.style={draw, rounded corners=2pt, align=center, minimum height=0.7cm, minimum width=1.7cm, fill=white},
+	az/.style={draw, dashed, rounded corners=3pt, inner sep=3pt},
+	arr/.style={-{Latex[length=1.6mm]}, thick},
+	lbl/.style={font=\scriptsize\bfseries, anchor=south west}
+]
+\node[box, fill=gray!15] (u) at (0,0) {Clients};
+\node[box, fill=orange!15] (gw) at (3,1.9) {API Gateway\\HTTP API};
+\node[box, fill=orange!25] (lam) at (5.6,1.9) {Lambda\\512 MB};
+\node[lbl] at (2.1,2.4) {(a) FaaS};
+\node[box, fill=blue!10] (vm1) at (4.3,0.6) {EC2 t4g.small};
+\node[lbl] at (2.1,0.95) {(b) IaaS-1};
+\node[box, fill=green!12] (alb1) at (3,-0.75) {ALB};
+\node[box, fill=blue!10, minimum width=1.4cm] (vma) at (5.2,-0.45) {t4g.small};
+\node[box, fill=blue!10, minimum width=1.4cm] (vmb) at (6.9,-0.45) {t4g.small};
+\node[lbl] at (2.1,-0.38) {(c) IaaS-HA};
+\node[box, fill=green!12] (alb2) at (3,-2.05) {ALB};
+\node[box, fill=teal!12, minimum width=1.4cm] (fa) at (5.2,-1.75) {Fargate};
+\node[box, fill=teal!12, minimum width=1.4cm] (fb) at (6.9,-1.75) {Fargate};
+\node[lbl] at (2.1,-1.68) {(d) CaaS};
+\node[box, fill=purple!12, minimum height=4.1cm, minimum width=1.5cm] (db) at (9.4,0) {Managed DB\\(same for all,\\excluded)};
+\draw[arr] (u) -- (gw); \draw[arr] (gw) -- (lam);
+\draw[arr] (u) -- (vm1);
+\draw[arr] (u) -- (alb1); \draw[arr] (alb1) -- (vma); \draw[arr] (alb1.east) to[bend right=12] (vmb);
+\draw[arr] (u) -- (alb2); \draw[arr] (alb2) -- (fa); \draw[arr] (alb2.east) to[bend right=12] (fb);
+\draw[arr, gray] (lam) -- (db); \draw[arr, gray] (vm1) -- (db);
+\draw[arr, gray] (vmb) -- (db); \draw[arr, gray] (fb) -- (db);
+\begin{scope}[on background layer]
+\node[az, fit=(vma)(fa), label={[font=\tiny]below:AZ a}] {};
+\node[az, fit=(vmb)(fb), label={[font=\tiny]below:AZ b}] {};
+\end{scope}
+\end{tikzpicture}
+
+\small AWS us-east-1, on-demand prices accessed 27 Nov 2026. (c) and (d) match FaaS availability.
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Method: a transparent cost model}
+\begin{columns}[T]
+\column{0.52\textwidth}
+\textbf{FaaS} (linear in requests $N$):
+\[ C = N\,(p_{req} + p_{gw} + d \cdot m \cdot p_{GBs}) \]
+\textbf{Always-on} (sized for the \emph{peak}):
+\[ n = \max(n_{min}, \lceil k_p \bar r / c \rceil) \]
+\[ C = 730\,n\,(p_{inst}+p_{IP}) + \text{disk} + \text{ALB} \]
+Break-even found by bisection (Python).
+\column{0.45\textwidth}
+\textbf{Base-case assumptions}
+\begin{itemize}\small
+\item Lambda 512 MB, 120 ms
+\item 20 ms CPU per request on servers
+\item peak = $3\times$ average
+\item t4g.small at 20\% baseline $\Rightarrow$ 20 req/s
+\item Fargate 0.5 vCPU at 60\% $\Rightarrow$ 15 req/s
+\item No free tier; DB, egress, logs excluded (equal for all)
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Result 1: where the lines cross}
+\begin{columns}[c]
+\column{0.55\textwidth}
+\includegraphics[width=\linewidth]{fig_cost_curves.pdf}
+\column{0.43\textwidth}
+\begin{tabular}{lrr}
+\toprule
+vs. & req/month & avg req/s \\
+\midrule
+IaaS-1 & 7.5M & 2.9 \\
+IaaS-HA & 26.9M & \textbf{10.2} \\
+CaaS & 54.0M & 20.6 \\
+\bottomrule
+\end{tabular}
+\vspace{8pt}
+
+\small Below $\approx$10 req/s (about 900k requests/day), FaaS is cheaper than an equally available design.
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Result 2: it depends a lot on the function}
+\begin{columns}[c]
+\column{0.55\textwidth}
+\includegraphics[width=\linewidth]{fig_sensitivity.pdf}
+\column{0.43\textwidth}
+\small Break-even vs.\ IaaS-HA (req/s):
+\begin{itemize}
+\item 128 MB, 50 ms: \textbf{49}
+\item 2048 MB, 1000 ms: \textbf{0.6}
+\end{itemize}
+Peak ratio:
+\begin{itemize}
+\item $k_p=6$: 52 req/s
+\item $k_p=10$: \textbf{FaaS always cheaper}
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Cost and security}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\textbf{At 10M requests/month (USD)}\\[3pt]
+\small
+\begin{tabular}{lrr}
+\toprule
+ & Total & front door \\
+\midrule
+FaaS & 22.00 & 10.00 \\
+IaaS-1 & 16.55 & 3.65 \\
+IaaS-HA & 57.72 & 31.91 \\
+CaaS & 60.75 & 31.91 \\
+\bottomrule
+\end{tabular}
+
+\vspace{4pt}
+ALB + IPv4 $>$ half of the HA bill.
+\column{0.48\textwidth}
+\textbf{Shared responsibility}
+\begin{itemize}\small
+\item AWS: hardware, network, hypervisor (all); OS + runtime (FaaS).
+\item Me: code, dependencies, IAM least privilege, encryption, input validation (all); OS patching + security groups (IaaS).
+\item KVKK: US region $\Rightarrow$ cross-border transfer rules (Art.~9).
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ------------------------------------------------------------
+\begin{frame}{Lessons and recommendation}
+\begin{itemize}
+\item \textbf{Start serverless} for small or bursty APIs: a few USD/month, HA included, no OS patching.
+\item \textbf{Measure} real duration and memory, then rerun the model.
+\item \textbf{Move to always-on} only when steady traffic is well above the break-even point.
+\item Surprise: gateways, load balancers and IPv4 addresses decide the comparison at small scale.
+\end{itemize}
+\vspace{6pt}
+\small\textbf{Limitations:} modeled, not measured; one provider and region; cold starts and engineering time not priced.\\
+\textbf{Future work:} deploy all four and measure; second provider; region close to Turkey; Savings Plans.
+\end{frame}
+
+\end{document}

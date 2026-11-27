@@ -1,0 +1,470 @@
+\documentclass[conference,a4paper]{IEEEtran}
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{cite}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+
+\lstset{
+	basicstyle=\ttfamily\footnotesize,
+	keywordstyle=\color{blue}\bfseries,
+	commentstyle=\color{gray}\itshape,
+	stringstyle=\color{red},
+	numbers=left,
+	numberstyle=\tiny\color{gray},
+	numbersep=5pt,
+	frame=single,
+	breaklines=true,
+	captionpos=b,
+	tabsize=4
+}
+
+\begin{document}
+
+\title{When Does Serverless Stop Being Cheaper? A Break-Even Cost Model for a Small Web API on AWS\\
+	{\footnotesize SEN421, Cloud Architecture and Services, Course Project, Fall 2026 (Topic 12, Part B)\\
+		Istanbul Ayd\i n University}
+}
+
+\author{\IEEEauthorblockN{Osman Enes Do\u{g}aner}
+	\IEEEauthorblockA{\textit{Department of Computer Engineering}\\
+		\textit{Istanbul Ayd\i n University}\\
+		Istanbul, Turkey \\
+		Student ID: B2305.010118 \\
+		osmandoganer@stu.aydin.edu.tr}
+}
+
+\maketitle
+
+\begin{abstract}
+Serverless functions are often called the cheapest way to run a small web API. Their bill grows with every request, though, while a virtual machine or a container costs about the same whether it is busy or idle. This Part B study for Topic 12 asks at what request rate a function-based deployment becomes more expensive than an always-on one, and how much that point moves with function memory, run time and traffic peaks. Four deployments of the same JSON API are modeled with AWS US East on-demand prices accessed on 27 November 2026: AWS Lambda behind an HTTP API, one small Graviton virtual machine, two virtual machines behind a load balancer, and two Fargate container tasks behind a load balancer. With 512 MB of memory and a 120 ms average run time, Lambda is cheaper than the single virtual machine below about 7.5 million requests per month, or 2.9 requests per second on average. Against the highly available designs the break-even point rises to about 27 million requests per month for virtual machines and 54 million for containers. Realistic memory and run-time settings move the break-even point by almost two orders of magnitude, and when the busiest hour carries ten times the average rate, the function option is cheaper at every load studied. Small or bursty APIs should start on functions, measure their real run time and memory, and move to always-on capacity once steady traffic passes the computed threshold.
+\end{abstract}
+
+\begin{IEEEkeywords}
+cloud computing, serverless computing, cost model, break-even analysis, AWS Lambda
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:introduction}
+
+A small team building a web API has to decide early how to run it. It can rent an always-on virtual machine (IaaS) or a container service, or it can use Function-as-a-Service (FaaS), where the provider runs the code only when a request arrives and bills per request and per millisecond of execution~\cite{nist,jonas}. Serverless is often sold as simpler and cheaper. The provider does handle servers, patching and scaling, but the cost advantage holds only up to some traffic level: the function bill grows with traffic, while a server has a fixed monthly price that is paid even at night when nobody calls the API.
+
+The decision is hard to undo. Code written for a function platform depends on its event format and on the services around it, and moving to servers later costs development time. Before committing, a team needs an answer it can defend: \emph{for the traffic we expect, which option is cheaper, and how far off can our estimate be before the answer changes?}
+
+This project answers the following specific question:
+
+\begin{quote}
+\emph{At what average request rate does a serverless web API on AWS Lambda become more expensive than an always-on deployment on virtual machines or containers, and how sensitive is that break-even point to function memory, function run time and the peak-to-average traffic ratio?}
+\end{quote}
+
+To answer it, I wrote a cost model in Python that uses only published on-demand prices and includes the supporting services each option needs (API gateway, load balancer, public IPv4 addresses, disks). It finds the break-even point by bisection for four alternatives, and I then varied the inputs to test sensitivity.
+
+Section~\ref{sec:related_work} covers the background and related work, Section~\ref{sec:design} the workload and the four architectures, and Section~\ref{sec:methodology} the model, its assumptions and the price sources. Section~\ref{sec:results} gives the results, Section~\ref{sec:discussion} discusses them, and Section~\ref{sec:conclusion} concludes.
+
+% =====================================================================
+\section{Background and Related Work}
+\label{sec:related_work}
+
+\subsection{Service models and pricing models}
+The NIST definition~\cite{nist} lists measured service and rapid elasticity among the essential characteristics of cloud computing. FaaS takes both furthest: a function scales from zero to many concurrent copies on its own, and the customer pays only for invocations and execution time. AWS Lambda charges a fee per million requests plus a duration fee in GB-seconds, which is allocated memory multiplied by billed run time~\cite{lambda}. Lambda also gives a function CPU power in proportion to its configured memory~\cite{lambdamem}, so memory and run time are linked: a larger memory setting costs more per millisecond but may finish sooner.
+
+Always-on options are billed per hour of provisioned capacity. EC2 bills per instance-hour~\cite{ec2}. Burstable T4g instances earn CPU credits and can run indefinitely at a baseline level, which is 20\% per vCPU for \texttt{t4g.small}~\cite{burst}. AWS Fargate, a serverless container engine, bills per vCPU-hour and per GB-hour of memory reserved by each running task~\cite{fargate}. Both always-on options usually need services that functions do not. An Application Load Balancer (ALB) spreads traffic across the copies and charges an hourly fee plus a usage fee in Load Balancer Capacity Units (LCU)~\cite{elb}, and since February 2024 AWS charges for every public IPv4 address~\cite{ipv4}.
+
+\subsection{Related work}
+Jonas et al.~\cite{jonas} describe serverless computing as the next phase of cloud programming and count cost among its main attractions, mostly because idle time is free. Adzic and Chatley~\cite{adzic} studied two real migrations to Lambda and reported large savings for applications with low or irregular traffic, and they noted that the economics change under constant heavy load. Eivy~\cite{eivy} warns against assuming serverless is always cheaper and uses a simple model to show that a steadily loaded function can cost several times more than an equivalent server. The course textbook~\cite{west} presents the IaaS/PaaS/FaaS spectrum together with the shared responsibility model~\cite{shared}, under which the provider takes on more of the security work as the abstraction level rises.
+
+These studies agree on the general picture. However, their prices are out of date, and some leave out load balancers and IPv4 addresses, which dominate the bill at small scale. This work redoes the comparison with current prices, adds a highly available baseline and a container option, and measures how far memory, duration and peak ratio move the break-even point. The earlier studies did not quantify that.
+
+% =====================================================================
+\section{Case Description}
+\label{sec:design}
+
+\subsection{Workload}
+The case is a small JSON REST API, such as the back end of a mobile app or a university club website, that reads and writes records in a managed database. Requests are short and spend most of their time waiting for the database; only a small part uses the CPU. All four designs need the same database, logging and Internet data transfer, so these costs are left out of the comparison (Section~\ref{sec:assumptions}). Traffic is uneven: the busiest hour is assumed to carry three times the monthly average rate.
+
+\subsection{Alternatives compared}
+Four deployments are modeled in the AWS US East (N.~Virginia) region. Fig.~\ref{fig:architecture} shows them.
+
+\begin{itemize}
+	\item \textbf{FaaS}: an API Gateway HTTP API invokes a Lambda function (x86, 512 MB). Scaling and multi-zone placement are handled by AWS.
+	\item \textbf{IaaS-1}: a single \texttt{t4g.small} instance (2 vCPU, 2 GiB, Graviton) with an 8 GB gp3 disk and one public IPv4 address. It is the cheapest always-on design and has no redundancy.
+	\item \textbf{IaaS-HA}: two or more \texttt{t4g.small} instances in two Availability Zones behind an ALB. Its availability is close to that of the FaaS option, so it is the fairer comparison.
+	\item \textbf{CaaS}: two or more Fargate tasks (Linux/Arm, 0.5 vCPU, 1 GB) behind an ALB.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+	font=\scriptsize,
+	box/.style={draw, rounded corners=2pt, align=center, minimum height=0.75cm, minimum width=1.7cm, fill=white},
+	az/.style={draw, dashed, rounded corners=3pt, inner sep=4pt},
+	arr/.style={-{Latex[length=1.6mm]}, thick},
+	lbl/.style={font=\scriptsize\bfseries, anchor=south west}
+]
+% users
+\node[box, fill=gray!15] (u) at (0,0) {Clients\\(mobile / web)};
+
+% FaaS
+\node[box, fill=orange!15] (gw) at (3,1.9) {API Gateway\\HTTP API};
+\node[box, fill=orange!25] (lam) at (5.6,1.9) {Lambda\\512 MB, x86};
+\node[lbl] at (2.1,2.45) {(a) FaaS};
+
+% IaaS-1
+\node[box, fill=blue!10] (vm1) at (4.3,0.6) {EC2 t4g.small\\+ public IPv4};
+\node[lbl] at (2.1,1.0) {(b) IaaS-1};
+
+% IaaS-HA
+\node[box, fill=green!12] (alb1) at (3,-0.75) {ALB};
+\node[box, fill=blue!10, minimum width=1.4cm] (vma) at (5.2,-0.45) {t4g.small\\AZ-a};
+\node[box, fill=blue!10, minimum width=1.4cm] (vmb) at (6.9,-0.45) {t4g.small\\AZ-b};
+\node[lbl] at (2.1,-0.35) {(c) IaaS-HA};
+
+% CaaS
+\node[box, fill=green!12] (alb2) at (3,-2.05) {ALB};
+\node[box, fill=teal!12, minimum width=1.4cm] (fa) at (5.2,-1.75) {Fargate task\\AZ-a};
+\node[box, fill=teal!12, minimum width=1.4cm] (fb) at (6.9,-1.75) {Fargate task\\AZ-b};
+\node[lbl] at (2.1,-1.65) {(d) CaaS};
+
+% database
+\node[box, fill=purple!12, minimum height=4.3cm, minimum width=1.6cm] (db) at (9.6,0) {Managed\\database\\(same in all\\designs;\\excluded\\from model)};
+
+\draw[arr] (u) -- (gw); \draw[arr] (gw) -- (lam);
+\draw[arr] (u) -- (vm1);
+\draw[arr] (u) -- (alb1); \draw[arr] (alb1) -- (vma); \draw[arr] (alb1.east) to[bend right=12] (vmb);
+\draw[arr] (u) -- (alb2); \draw[arr] (alb2) -- (fa); \draw[arr] (alb2.east) to[bend right=12] (fb);
+\draw[arr, gray] (lam) -- (db); \draw[arr, gray] (vm1) -- (db);
+\draw[arr, gray] (vmb) -- (db); \draw[arr, gray] (fb) -- (db);
+
+\begin{scope}[on background layer]
+\node[az, fit=(vma)(fa), label={[font=\tiny]below:Availability Zone a}] {};
+\node[az, fit=(vmb)(fb), label={[font=\tiny]below:Availability Zone b}] {};
+\end{scope}
+\end{tikzpicture}
+\caption{The four alternatives modeled. Requests flow from the clients through the front door of each design (API Gateway, a public IP or an ALB) to the compute layer. The database is shared by all designs and is not part of the cost comparison.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Requirements and responsibilities}
+The API must answer interactive requests, keep running when one server fails (in the HA, CaaS and FaaS options), and protect any personal data it stores, as Turkish Law No.~6698 on the Protection of Personal Data (KVKK) requires~\cite{kvkk}. Table~\ref{tab:resp} shows who is responsible for each layer under the shared responsibility model~\cite{shared}.
+
+\begin{table}[htbp]
+	\caption{Shared Responsibility per Alternative (P = provider, C = customer)}
+	\begin{center}
+		\footnotesize
+		\begin{tabular}{|l|c|c|c|}
+			\hline
+			\textbf{Layer} & \textbf{IaaS} & \textbf{CaaS} & \textbf{FaaS} \\
+			\hline
+			Physical, network, hypervisor & P & P & P \\
+			\hline
+			Guest OS patching & C & P & P \\
+			\hline
+			Runtime / container image & C & C & P (runtime) \\
+			\hline
+			Scaling and capacity & C & C (rules) & P \\
+			\hline
+			Application code, dependencies & C & C & C \\
+			\hline
+			IAM, data, encryption settings & C & C & C \\
+			\hline
+		\end{tabular}
+		\label{tab:resp}
+	\end{center}
+\end{table}
+
+% =====================================================================
+\section{Methodology}
+\label{sec:methodology}
+
+\subsection{Cost model}
+Let $N$ be the number of requests per month, $T = 730 \times 3600$ s the length of a month, $\bar{r} = N/T$ the average request rate and $r_p = k_p \bar{r}$ the peak rate, where $k_p$ is the peak-to-average ratio. The monthly cost of the function option is linear in $N$:
+\begin{equation}
+C_{\mathrm{FaaS}}(N) = N\left(p_{\mathrm{req}} + p_{\mathrm{gw}} + \frac{d}{1000}\cdot\frac{m}{1024}\cdot p_{\mathrm{GBs}}\right)
+\label{eq:faas}
+\end{equation}
+where $d$ is the billed duration in ms, $m$ the memory in MB, and the $p$ terms are the unit prices in Table~\ref{tab:prices}.
+
+An always-on option has to be sized for the peak rate. If one instance can safely serve $c$ requests per second, the number of instances is $n = \max(n_{\min}, \lceil r_p/c \rceil)$, where $n_{\min}=1$ for IaaS-1 and $2$ for the HA designs. Its monthly cost is
+\begin{equation}
+C_{\mathrm{AO}}(N) = 730\,n\,(p_{\mathrm{inst}} + p_{\mathrm{IP}}) + n\,S + C_{\mathrm{ALB}}(\bar{r})
+\label{eq:ao}
+\end{equation}
+where $S$ is the monthly disk price per instance (zero for Fargate) and $C_{\mathrm{ALB}}$ is the ALB hourly fee plus its two public IP addresses plus LCUs (zero for IaaS-1). LCUs are estimated as the larger of $\bar{r}/25$ (new connections, assuming no connection reuse) and the processed gigabytes per hour~\cite{elb}.
+
+The capacity $c$ follows from the CPU time per request, $t_{\mathrm{cpu}}$. A \texttt{t4g.small} running at its 20\% baseline on 2 vCPUs, with 20 ms of CPU per request, serves $c = 2 \times 0.2 / 0.02 = 20$ requests/s without paying for surplus credits. A Fargate task with 0.5 vCPU at a 60\% target utilization serves $c = 15$ requests/s.
+
+The break-even point $N^{*}$ is the smallest $N$ for which $C_{\mathrm{FaaS}}(N) \ge C_{\mathrm{AO}}(N)$. It is found by bisection on a logarithmic scale between $10^4$ and $2\times10^9$ requests per month.
+
+\subsection{Assumptions}
+\label{sec:assumptions}
+\begin{enumerate}
+	\item Region US East (N.~Virginia), on-demand Linux prices, 730 hours per month, prices in USD without tax.
+	\item Free tiers are excluded, because they are temporary and only for new accounts. Their effect is discussed in Section~\ref{sec:discussion}.
+	\item Base case: Lambda x86, $m=512$ MB, $d=120$ ms; $t_{\mathrm{cpu}}=20$ ms per request on servers; $k_p = 3$; 10 KB per request through the ALB.
+	\item Data transfer out, the database, CloudWatch logs and DNS are excluded because they are equal for all options.
+	\item Each EC2 instance and each Fargate task has a public IPv4 address (for package and image downloads), so no NAT gateway is needed.
+	\item Engineering and operations time is not priced; it is discussed qualitatively.
+\end{enumerate}
+
+\begin{table}[htbp]
+	\caption{Unit Prices Used (AWS us-east-1, accessed 27 Nov 2026)}
+	\begin{center}
+		\footnotesize
+		\begin{tabular}{|l|r|c|}
+			\hline
+			\textbf{Item} & \textbf{Price (USD)} & \textbf{Src.} \\
+			\hline
+			Lambda requests, per million & 0.20 & \cite{lambda} \\
+			\hline
+			Lambda duration x86, per GB-s & 0.0000166667 & \cite{lambda} \\
+			\hline
+			Lambda duration Arm, per GB-s & 0.0000133334 & \cite{lambda} \\
+			\hline
+			HTTP API, per million (first 300M) & 1.00 & \cite{apigw} \\
+			\hline
+			EC2 \texttt{t4g.small}, per hour & 0.0168 & \cite{ec2} \\
+			\hline
+			EBS gp3, per GB-month & 0.08 & \cite{ebs} \\
+			\hline
+			Fargate Arm, per vCPU-hour & 0.03238 & \cite{fargate} \\
+			\hline
+			Fargate Arm, per GB-hour & 0.00356 & \cite{fargate} \\
+			\hline
+			ALB, per hour & 0.0225 & \cite{elb} \\
+			\hline
+			ALB, per LCU-hour & 0.008 & \cite{elb} \\
+			\hline
+			Public IPv4 address, per hour & 0.005 & \cite{ipv4} \\
+			\hline
+		\end{tabular}
+		\label{tab:prices}
+	\end{center}
+\end{table}
+
+\subsection{Reproducibility and verification}
+The model is one Python~3 script (\texttt{cost\_model.py}, using NumPy and Matplotlib). It prints every table in this paper and draws both figures from the prices and assumptions defined at its top. A hand calculation checks the base case: Eq.~(\ref{eq:faas}) gives $0.20 + 1.00 + 0.12 \times 0.5 \times 16.6667 = 2.20$ USD per million requests, the same value the script prints.
+
+% =====================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Monthly cost by traffic level}
+Table~\ref{tab:scen} gives the monthly cost of each option at five traffic levels, and Fig.~\ref{fig:curves} shows the full curves. The function cost rises in a straight line. The always-on options stay flat and step up each time the peak needs another instance.
+
+\begin{table}[htbp]
+	\caption{Monthly Cost (USD) by Requests per Month}
+	\begin{center}
+		\footnotesize
+		\begin{tabular}{|l|r|r|r|r|r|}
+			\hline
+			\textbf{Option} & \textbf{1M} & \textbf{5M} & \textbf{10M} & \textbf{30M} & \textbf{100M} \\
+			\hline
+			FaaS & \textbf{2.20} & \textbf{11.00} & 22.00 & 66.00 & 220.00 \\
+			\hline
+			IaaS-1 & 16.55 & 16.55 & \textbf{16.55} & \textbf{33.11} & \textbf{99.32}$^{*}$ \\
+			\hline
+			IaaS-HA & 56.92 & 57.28 & 57.72 & 59.50 & 131.94 \\
+			\hline
+			CaaS & 59.95 & 60.30 & 60.75 & 80.59 & 177.15 \\
+			\hline
+		\end{tabular}\\[2pt]
+		{\scriptsize $^{*}$Above 17.5M requests IaaS-1 needs several servers and in practice becomes IaaS-HA.}
+		\label{tab:scen}
+	\end{center}
+\end{table}
+
+\begin{figure}[htbp]
+	\centerline{\includegraphics[width=\linewidth]{fig_cost_curves.pdf}}
+	\caption{Monthly cost against monthly requests (log-log scale). Vertical grey lines mark the three break-even points with the FaaS option.}
+	\label{fig:curves}
+\end{figure}
+
+\subsection{Cost breakdown}
+Table~\ref{tab:cost} splits the cost at 10 million requests per month (about 3.8 requests/s on average). In the FaaS option the HTTP API costs as much as the Lambda compute. In the two highly available designs the ``front door'' (ALB hourly fee, LCUs and four public IPv4 addresses) costs more than the servers or containers behind it.
+
+\begin{table}[htbp]
+	\caption{Monthly Cost Breakdown at 10M Requests/Month (USD)}
+	\begin{center}
+		\footnotesize
+		\begin{tabular}{|l|r|r|r|r|}
+			\hline
+			\textbf{Cost item} & \textbf{FaaS} & \textbf{IaaS-1} & \textbf{IaaS-HA} & \textbf{CaaS} \\
+			\hline
+			Compute & 10.00 & 12.26 & 24.53 & 28.83 \\
+			\hline
+			Requests (Lambda) & 2.00 & -- & -- & -- \\
+			\hline
+			Storage (EBS) & -- & 0.64 & 1.28 & -- \\
+			\hline
+			Front door$^{\dagger}$ & 10.00 & 3.65 & 31.91 & 31.91 \\
+			\hline
+			\textbf{Total} & \textbf{22.00} & \textbf{16.55} & \textbf{57.72} & \textbf{60.75} \\
+			\hline
+		\end{tabular}\\[2pt]
+		{\scriptsize $^{\dagger}$HTTP API for FaaS; public IPv4 and ALB for the others.}
+		\label{tab:cost}
+	\end{center}
+\end{table}
+
+\subsection{Break-even points}
+Table~\ref{tab:be} lists the break-even points for the base case. Lambda beats a single small server only below about 7.5 million requests per month, which is 2.9 requests/s on average or about 250{,}000 per day. Against designs with comparable availability the threshold is about 3.6 times higher for IaaS-HA and 7 times higher for CaaS. Running the function on Arm moves the IaaS-1 break-even point only from 7.5M to 8.3M requests, because the Arm discount applies to the duration charge and not to the request and gateway fees.
+
+\begin{table}[htbp]
+	\caption{Break-Even Point Against FaaS (Base Case)}
+	\begin{center}
+		\footnotesize
+		\begin{tabular}{|l|r|r|r|}
+			\hline
+			\textbf{Always-on option} & \textbf{Req/month} & \textbf{Req/day} & \textbf{Avg req/s} \\
+			\hline
+			IaaS-1 & 7.5M & 247k & 2.9 \\
+			\hline
+			IaaS-HA & 26.9M & 885k & 10.2 \\
+			\hline
+			CaaS & 54.0M & 1.78M & 20.6 \\
+			\hline
+		\end{tabular}
+		\label{tab:be}
+	\end{center}
+\end{table}
+
+\subsection{Sensitivity to memory and run time}
+Fig.~\ref{fig:sens} shows how the IaaS-HA break-even rate changes with function memory and duration. A light function (128 MB, 50 ms) stays cheaper up to about 49 requests/s, and a heavy one (2048 MB, 1000 ms) is already more expensive at 0.6 requests/s. The base case (512 MB, 120 ms) falls between the 100 ms and 200 ms cells of the 512 MB row (11.1 and 7.8 requests/s).
+
+\begin{figure}[htbp]
+	\centerline{\includegraphics[width=\linewidth]{fig_sensitivity.pdf}}
+	\caption{Break-even average request rate (requests/s) of FaaS against IaaS-HA for different function memory sizes and durations. Higher values mean FaaS stays cheaper for longer.}
+	\label{fig:sens}
+\end{figure}
+
+\subsection{Sensitivity to traffic peaks}
+Always-on capacity is sized for the peak, so burstier traffic favors functions. Against IaaS-HA the break-even rate is 10.2 requests/s for both $k_p=1.5$ and $k_p=3$, because the two minimum instances cover the peak in both cases. It rises to 52 requests/s for $k_p=6$. For $k_p=10$ there is no break-even point: each extra server added for the peak costs more per request than Lambda does.
+
+% =====================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Which option is better, and when}
+For a small API with up to a few hundred thousand requests per day, functions are the better choice. The bill is a few dollars a month, availability comes without extra work, and nobody on the team has to patch an operating system (Table~\ref{tab:resp}). A single server is cheaper above about 2.9 requests/s, but it is a single point of failure, so that comparison is unfair to functions. With availability matched, functions stay cheaper up to about 10 requests/s on average, which is close to one million requests per day. Few student, club or small-business APIs get that busy.
+
+Above roughly 10 to 20 requests/s of steady traffic, always-on capacity is cheaper, and the gap widens with load: at 100M requests the HA servers cost 40\% less than Lambda. Busy APIs with stable traffic should therefore move to servers or containers, and Savings Plans~\cite{fargate}, which the model leaves out, would make them cheaper still.
+
+Of the three always-on designs, Fargate was the most expensive at every load in this model. For this workload it has a fixed monthly cost, like EC2, and a higher price per unit of compute, so its advantages are operational: no OS patching and simpler deployments.
+
+\subsection{Surprising findings}
+The supporting services mattered more than the compute: at low load the ALB and IPv4 addresses are more than half of the HA bill, and the API Gateway is half of the Lambda bill. An estimate that compared only the Lambda price with the EC2 instance price would underestimate the HA bill by more than a factor of two. Switching Lambda to Arm saves only 9\% in the base case, much less than the 20\% duration discount suggests. I also did not expect burstiness alone to remove the break-even point entirely.
+
+\subsection{Security and shared responsibility}
+Under the shared responsibility model~\cite{shared}, AWS secures the physical data centers, network and hypervisor in all four designs. With FaaS it also patches the operating system and the language runtime, which takes a large class of vulnerabilities off the customer's list. In every design the customer is still responsible for the application code and its dependencies, IAM permissions (each function or task should have its own least-privilege role), encryption of data at rest and in transit, and input validation. The always-on designs add more work: security groups should let only the ALB reach the instances, Session Manager should replace SSH access, and someone has to schedule OS updates.
+
+Under KVKK~\cite{kvkk}, the choice of provider does not change the legal duties of the data controller. If the API stores personal data of people in Turkey, transferring that data to a US region must follow the cross-border transfer rules in the amended Article~9. A European region, or a provider with a region in Turkey, might then be preferred, and its prices would differ from the ones used here.
+
+\subsection{Limitations}
+The results come from a model and were not measured. Its main limitations are: (1) the CPU time per request (20 ms) and the duration (120 ms) are assumed, and Fig.~\ref{fig:sens} shows that the result is very sensitive to them; (2) only one provider and one region are modeled, and prices differ in regions closer to Turkey such as Frankfurt; (3) cold-start latency is not priced, although it affects users of rarely called functions; (4) the HTTP API volume discount above 300M requests and Lambda's tiered duration pricing are ignored; (5) engineering time, which often dominates at small scale, is not included; and (6) free tiers are excluded. With the Lambda free tier (1M requests and 400{,}000 GB-s per month) and the 12-month HTTP API free tier, the FaaS bill at 1M requests would be zero, so functions would win at small scale by an even wider margin.
+
+% =====================================================================
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+For a small web API on AWS with 512 MB and 120 ms per invocation, the model shows that serverless is cheaper than an equally available always-on design up to about 27 million requests per month (10 requests/s on average), and cheaper than a single small server up to about 7.5 million requests per month. Function memory and duration move the break-even point by almost two orders of magnitude, and traffic peaks push it strongly toward functions.
+
+A small team should start serverless, measure the real billed duration and memory with the provider's monitoring, recompute the break-even point with the script, and move to always-on capacity only when steady traffic is well above it. At small scale, gateways, load balancers and IPv4 addresses decide the comparison, so every estimate has to include them.
+
+Future work could (1) deploy the API in all four ways and replace the assumed duration and CPU time with measured values, (2) repeat the model for a second provider and a region close to Turkey, (3) include Savings Plans and reserved capacity, and (4) price engineering and operations time to estimate the full total cost of ownership.
+
+% =====================================================================
+\section*{AI Tool Use and Originality Declaration}
+\label{sec:ai_declaration}
+
+% Scale from the course guidelines, Section 11.2.
+Claude (Anthropic), used through Claude Code, supported the project only in the areas the course permits: it wrote the cost-model script from the student's model and assumptions, generated both figures and the architecture diagram, did the LaTeX formatting of the report, revised the wording of the report text, and prepared the slides. An early AI text draft was not used. The topic, research question, literature review, choice of architectures, analysis, interpretation, discussion and conclusion are the student's own work, and the student wrote the report text, which Claude then revised for wording. The outputs were verified in three ways: the script was rerun and every number in the tables and slides was compared with its output; the FaaS cost per million requests was checked by hand (Section~\ref{sec:methodology}); and the student checked the EC2 \texttt{t4g.small} price against the official AWS On-Demand pricing page on 27 Nov 2026. The student chose Topic 12, directed the work and takes full responsibility for the accuracy and integrity of the submitted work. Table~\ref{tab:ai_use} uses the course scale: 0 = not used, 1 = minimal hints, 2 = low support with student-authored final content, 3 = regular support for specific sub-tasks with critical student review, 4 = high support for critical sub-tasks, 5 = very high AI contribution, 6 = AI-led work.
+
+\begin{table}[htbp]
+	\caption{AI Use Disclosure Summary}
+	\label{tab:ai_use}
+	\centering
+	\footnotesize
+	\begin{tabular}{|p{0.35\linewidth}|c|p{0.38\linewidth}|}
+		\hline
+		\textbf{Project Stage} & \textbf{Level} & \textbf{Brief Description} \\
+		\hline
+		Topic and question & 0 & Student chose Topic 12 and wrote the research question \\
+		\hline
+		Literature and documentation search & 1 & Student found and read the sources and wrote the review; AI suggested rewording \\
+		\hline
+		Design, deployment, and configuration & 2 & Student chose the four architectures; AI drew the diagram; no deployment (Part B) \\
+		\hline
+		Measurement, cost analysis, and modeling & 4 & Student set the model and assumptions; AI wrote \texttt{cost\_model.py} and the figures; output checked by hand \\
+		\hline
+		Writing, editing, and LaTeX formatting & 3 & Student wrote the text; AI revised its wording throughout, did the LaTeX and the slides \\
+		\hline
+		Interpretation, discussion, and conclusion & 1 & Interpretation and conclusions by the student; AI only reworded some sentences \\
+		\hline
+	\end{tabular}
+\end{table}
+
+\begin{thebibliography}{00}
+
+\bibitem{nist} P.~Mell and T.~Grance, ``The NIST definition of cloud computing,'' National Institute of Standards and Technology, Gaithersburg, MD, USA, NIST Special Publication 800-145, 2011.
+
+\bibitem{west} J.~West, \textit{CompTIA Cloud+ Guide to Cloud Computing}, 2nd~ed. Boston, MA, USA: Cengage, 2024.
+
+\bibitem{jonas} E.~Jonas \textit{et al.}, ``Cloud programming simplified: A Berkeley view on serverless computing,'' Univ. of California, Berkeley, Tech. Rep. UCB/EECS-2019-3, 2019. [Online]. Available: \url{https://arxiv.org/abs/1902.03383}
+
+\bibitem{adzic} G.~Adzic and R.~Chatley, ``Serverless computing: Economic and architectural impact,'' in \textit{Proc. 11th Joint Meeting on Foundations of Software Engineering (ESEC/FSE)}, Paderborn, Germany, 2017, pp.~884--889.
+
+\bibitem{eivy} A.~Eivy, ``Be wary of the economics of `serverless' cloud computing,'' \textit{IEEE Cloud Computing}, vol.~4, no.~2, pp.~6--12, 2017.
+
+\bibitem{lambda} Amazon Web Services, ``AWS Lambda pricing.'' [Online]. Available: \url{https://aws.amazon.com/lambda/pricing/}. [Accessed: 27 Nov. 2026].
+
+\bibitem{lambdamem} Amazon Web Services, ``Configure Lambda function memory,'' AWS Lambda Developer Guide. [Online]. Available: \url{https://docs.aws.amazon.com/lambda/latest/dg/configuration-memory.html}. [Accessed: 27 Nov. 2026].
+
+\bibitem{apigw} Amazon Web Services, ``Amazon API Gateway pricing.'' [Online]. Available: \url{https://aws.amazon.com/api-gateway/pricing/}. [Accessed: 27 Nov. 2026].
+
+\bibitem{ec2} Amazon Web Services, ``Amazon EC2 On-Demand pricing.'' [Online]. Available: \url{https://aws.amazon.com/ec2/pricing/on-demand/}. [Accessed: 27 Nov. 2026].
+
+\bibitem{burst} Amazon Web Services, ``Key concepts for burstable performance instances,'' Amazon EC2 User Guide. [Online]. Available: \url{https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-credits-baseline-concepts.html}. [Accessed: 27 Nov. 2026].
+
+\bibitem{ebs} Amazon Web Services, ``Amazon EBS pricing.'' [Online]. Available: \url{https://aws.amazon.com/ebs/pricing/}. [Accessed: 27 Nov. 2026].
+
+\bibitem{fargate} Amazon Web Services, ``AWS Fargate pricing.'' [Online]. Available: \url{https://aws.amazon.com/fargate/pricing/}. [Accessed: 27 Nov. 2026].
+
+\bibitem{elb} Amazon Web Services, ``Elastic Load Balancing pricing.'' [Online]. Available: \url{https://aws.amazon.com/elasticloadbalancing/pricing/}. [Accessed: 27 Nov. 2026].
+
+\bibitem{ipv4} J.~Barr, ``New -- AWS public IPv4 address charge + Public IP Insights,'' AWS News Blog, Jul. 2023. [Online]. Available: \url{https://aws.amazon.com/blogs/aws/new-aws-public-ipv4-address-charge-public-ip-insights/}. [Accessed: 27 Nov. 2026].
+
+\bibitem{shared} Amazon Web Services, ``Shared responsibility model.'' [Online]. Available: \url{https://aws.amazon.com/compliance/shared-responsibility-model/}. [Accessed: 27 Nov. 2026].
+
+\bibitem{kvkk} Republic of T\"urkiye, ``Law No.~6698 on the Protection of Personal Data,'' \textit{Official Gazette}, no.~29677, 7 Apr. 2016. [Online]. Available: \url{https://www.kvkk.gov.tr/}. [Accessed: 27 Nov. 2026].
+
+\end{thebibliography}
+
+\appendix
+
+\section{Code Repository}
+\label{app:code}
+
+The cost model is available at: \url{https://github.com/enesdoganer/serverless-breakeven-cost-model}. Running \texttt{python3 cost\_model.py} reproduces every table and figure. The core of the function cost is:
+
+\begin{lstlisting}[language=Python, caption={FaaS cost function (Eq.~1)}, label={lst:faas}]
+def cost_lambda(n, a=A, arch="x86"):
+    gbs = P["lambda_gbs_x86"] if arch == "x86" \
+          else P["lambda_gbs_arm"]
+    req  = n * P["lambda_req"]
+    comp = n * (a["dur_ms"]/1000) \
+             * (a["mem_mb"]/1024) * gbs
+    api  = n * P["apigw_http"]
+    return {"compute": comp, "requests": req,
+            "front": api, "total": comp + req + api}
+\end{lstlisting}
+
+\end{document}
